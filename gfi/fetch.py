@@ -124,7 +124,9 @@ def normalize_issue(
 
 
 def fetch_repo_issues(
-    repo: str, token: str | None
+    repo: str,
+    token: str | None,
+    notes_out: list[str] | None = None,
 ) -> tuple[list[dict], str | None, int, str]:
     """Fetch open tracked-label issues for one repo, deduplicated by number.
 
@@ -150,6 +152,8 @@ def fetch_repo_issues(
     full_name = meta.get("full_name")
     if isinstance(full_name, str) and full_name and full_name != repo:
         notes.append(f"renamed to {full_name}")
+        if notes_out is not None:
+            notes_out.extend(notes)
     by_number: dict[int, dict] = {}
     errors: list[str] = []
     for label in LABELS:
@@ -338,7 +342,12 @@ def main(argv: list[str] | None = None) -> int:
     pr_counts: dict[str, int] = {}
     repo_notes: dict[str, list[str]] = {}
     for repo in repos:
-        issues, language, stars, error = fetch_repo_issues(repo, token)
+        repo_note_list: list[str] = []
+        issues, language, stars, error = fetch_repo_issues(
+            repo,
+            token,
+            notes_out=repo_note_list,
+        )
         if error and not issues:
             print(f"Warning: skipping {repo}: {error}", file=sys.stderr)
             failed.append(repo)
@@ -349,17 +358,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Warning: {repo} partially fetched: {error}", file=sys.stderr)
         meta[repo] = {"language": language, "stars": stars}
         counts[repo] = len(issues)
-
-        notes: list[str] = []
-        if meta[repo].get("archived"):
-            notes.append("archived")
-            print(f"Warning: {repo} is archived", file=sys.stderr)
-        full_name = meta[repo].get("full_name")
-        if isinstance(full_name, str) and full_name and full_name != repo:
-            notes.append(f"renamed to {full_name}")
-            print(f"Warning: {repo} was renamed to {full_name}", file=sys.stderr)
-        if notes:
-            repo_notes[repo] = notes
+        for note in repo_note_list:
+            if note == "archived":
+                print(f"Warning: {repo} is archived", file=sys.stderr)
+            elif note.startswith("renamed to "):
+                print(f"Warning: {repo} was {note}", file=sys.stderr)
+        if repo_note_list:
+            repo_notes[repo] = repo_note_list
 
         prs, bodies, pr_error = fetch_repo_prs(repo, token)
         if pr_error:
