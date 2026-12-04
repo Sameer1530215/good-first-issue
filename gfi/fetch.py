@@ -14,6 +14,7 @@ both labels is listed once, with both labels recorded in "matched_labels".
 Linked PRs: for each repo the open pull requests (up to 30) are fetched, and
 a PR is linked to a tracked issue when the PR title or body mentions the
 issue number as "#<number>" (for example "Fixes #123" or "closes #45").
+With a token, GitHub's manually linked issues are also included.
 Links are recorded per issue ("linked_prs") and in data/pull_requests.json.
 
 Usage:
@@ -24,7 +25,8 @@ Environment:
         authenticated (5,000 requests/hour). Without a token the API allows
         only 60 requests/hour from the caller's IP. One run makes 4 requests
         per repo (metadata, one issues call per label, one pull-request call),
-        so the default 14-repo list needs about 56 requests unauthenticated.
+        plus one GraphQL request for manual links when authenticated and the
+        repo has both tracked issues and open PRs.
 
 Notes:
     - The list-issues endpoint returns pull requests too; those are filtered
@@ -37,6 +39,7 @@ Notes:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -139,7 +142,10 @@ def fetch_repo_issues(
     try:
         meta = api_get(f"{API_BASE}/repos/{repo}", token)
     except urllib.error.HTTPError as exc:
-        return [], None, 0, f"HTTP {exc.code} on repo metadata"
+        return [], None, 0, (
+            f"{repo} returned 404 - the repo may have been renamed or deleted"
+            if exc.code == 404 else f"HTTP {exc.code} on repo metadata"
+        )
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return [], None, 0, f"network error on repo metadata: {exc}"
     if not isinstance(meta, dict):
@@ -227,16 +233,63 @@ def fetch_repo_prs(repo: str, token: str | None) -> tuple[list[dict], dict[int, 
     for raw in items:
         if not isinstance(raw, dict):
             continue
+        author = raw.get("user") or {}
+        if author.get("type") == "Bot" or author.get("login", "").endswith("[bot]"):
+            continue
         prs.append(normalize_pr(raw, repo))
         if raw.get("number") is not None:
             bodies[raw["number"]] = raw.get("body") or ""
     return prs, bodies, ""
 
 
+def fetch_manual_pr_links(repo: str, prs: list[dict], token: str) -> dict[int, set[int]]:
+    """Fetch manually linked issues for this repo's open PRs in one request."""
+    owner, name = repo.split("/", 1)
+    numbers = [pr["pr_number"] for pr in prs if isinstance(pr["pr_number"], int)]
+    if not numbers:
+        return {}
+    # GitHub allows at most 10 manual issue links per PR.
+    selections = "\n".join(
+        f"pr{n}: pullRequest(number: {n}) {{"
+        " closingIssuesReferences(first: 10, userLinkedOnly: true)"
+        " { nodes { number repository { nameWithOwner } } } }"
+        for n in numbers
+    )
+    query = (
+        "query($owner: String!, $name: String!) {"
+        f" repository(owner: $owner, name: $name) {{ {selections} }} }}"
+    )
+    payload = {"query": query, "variables": {"owner": owner, "name": name}}
+    request = urllib.request.Request(
+        f"{API_BASE}/graphql",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={**build_headers(token), "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        result = json.load(response)
+    repository = (result.get("data") or {}).get("repository")
+    if result.get("errors") or not repository:
+        raise ValueError("GitHub did not return manual PR links")
+
+    links: dict[int, set[int]] = {}
+    for number in numbers:
+        pr = repository.get(f"pr{number}") or {}
+        connection = pr.get("closingIssuesReferences") or {}
+        links[number] = {
+            node["number"]
+            for node in connection.get("nodes") or []
+            if node and node["repository"]["nameWithOwner"].casefold() == repo.casefold()
+        }
+    return links
+
+
 def link_prs_to_issues(
-    issues: list[dict], prs: list[dict], raw_pr_bodies: dict[int, str]
+    issues: list[dict],
+    prs: list[dict],
+    raw_pr_bodies: dict[int, str],
+    manual_links: dict[int, set[int]] | None = None,
 ) -> list[dict]:
-    """Link PRs to tracked issues by #<number> mentions in title or body.
+    """Link PRs by GitHub manual links and #<number> mentions in title or body.
 
     Only links to issues present in the tracked list for the same repo.
     Returns the PRs that link to at least one tracked issue, with
@@ -245,12 +298,14 @@ def link_prs_to_issues(
     tracked = {issue["number"] for issue in issues}
     by_number = {issue["number"]: issue for issue in issues}
     linked: list[dict] = []
+    manual_links = manual_links or {}
     for pr in prs:
-        text = pr["pr_title"] + "\n" + raw_pr_bodies.get(pr["pr_number"], "")
-        refs = [n for n in extract_issue_refs(text) if n in tracked]
+        number = pr["pr_number"]
+        text = pr["pr_title"] + "\n" + raw_pr_bodies.get(number, "")
+        refs = tracked.intersection(set(extract_issue_refs(text)) | manual_links.get(number, set()))
         if not refs:
             continue
-        pr["linked_issue_numbers"] = sorted(set(refs))
+        pr["linked_issue_numbers"] = sorted(refs)
         linked.append(pr)
         for number in pr["linked_issue_numbers"]:
             by_number[number]["linked_prs"].append(pr["pr_number"])
@@ -326,6 +381,9 @@ def update_readme_table(readme_text: str, table: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="Fetch and summarize without writing files")
+    args = parser.parse_args(argv)
     repos = parse_repo_list(REPOS_FILE.read_text(encoding="utf-8"))
     if not repos:
         print(f"No repos found in {REPOS_FILE}", file=sys.stderr)
@@ -337,6 +395,7 @@ def main(argv: list[str] | None = None) -> int:
     all_issues: list[dict] = []
     all_prs: list[dict] = []
     failed: list[str] = []
+    failure_reasons: dict[str, str] = {}
     meta: dict[str, dict] = {}
     counts: dict[str, int] = {}
     pr_counts: dict[str, int] = {}
@@ -351,6 +410,7 @@ def main(argv: list[str] | None = None) -> int:
         if error and not issues:
             print(f"Warning: skipping {repo}: {error}", file=sys.stderr)
             failed.append(repo)
+            failure_reasons[repo] = error
             counts[repo] = 0
             pr_counts[repo] = 0
             continue
@@ -371,7 +431,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Warning: {repo} PRs not fetched: {pr_error}", file=sys.stderr)
             prs = []
             bodies = {}
-        linked = link_prs_to_issues(issues, prs, bodies)
+        manual_links = {}
+        if token and issues and prs:
+            try:
+                manual_links = fetch_manual_pr_links(repo, prs, token)
+            except (OSError, ValueError) as exc:
+                print(f"Warning: {repo} manual PR links not fetched: {exc}", file=sys.stderr)
+        linked = link_prs_to_issues(issues, prs, bodies, manual_links)
         pr_counts[repo] = len(linked)
         all_issues.extend(issues)
         all_prs.extend(linked)
@@ -386,37 +452,42 @@ def main(argv: list[str] | None = None) -> int:
         "labels_tracked": LABELS,
         "repos_tracked": len(repos),
         "repos_failed": failed,
+        "repo_failure_reasons": failure_reasons,
         "issue_count": len(all_issues),
         "issues": all_issues,
         "repo_notes": repo_notes,
     }
-    ISSUES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    ISSUES_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if not args.dry_run:
+        ISSUES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ISSUES_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
-    pr_payload = {
-        "generated_at": payload["generated_at"],
-        "repos_tracked": len(repos),
-        "pr_count": len(all_prs),
-        "pull_requests": all_prs,
-    }
-    PRS_FILE.write_text(json.dumps(pr_payload, indent=2) + "\n", encoding="utf-8")
+        pr_payload = {
+            "generated_at": payload["generated_at"],
+            "repos_tracked": len(repos),
+            "pr_count": len(all_prs),
+            "pull_requests": all_prs,
+        }
+        PRS_FILE.write_text(json.dumps(pr_payload, indent=2) + "\n", encoding="utf-8")
 
-    rows = build_repo_rows(repos, meta, counts, pr_counts)
-    table = render_repo_table(rows)
-    if README_FILE.exists():
-        old_text = README_FILE.read_text(encoding="utf-8")
-        new_text = update_readme_table(old_text, table)
-        if new_text != old_text:
-            README_FILE.write_text(new_text, encoding="utf-8")
-            print("Updated the tracked-repos table in README.md")
-        else:
-            print("README.md markers not found, table not updated", file=sys.stderr)
+        rows = build_repo_rows(repos, meta, counts, pr_counts)
+        table = render_repo_table(rows)
+        if README_FILE.exists():
+            old_text = README_FILE.read_text(encoding="utf-8")
+            new_text = update_readme_table(old_text, table)
+            if new_text != old_text:
+                README_FILE.write_text(new_text, encoding="utf-8")
+                print("Updated the tracked-repos table in README.md")
+            else:
+                print("README.md markers not found, table not updated", file=sys.stderr)
 
     print(
         f"Fetched {len(all_issues)} issues and {len(all_prs)} linked PRs "
         f"from {len(repos) - len(failed)}/{len(repos)} repos."
     )
-    print(f"Wrote {ISSUES_FILE} and {PRS_FILE}")
+    if args.dry_run:
+        print("Dry run: no files written.")
+    else:
+        print(f"Wrote {ISSUES_FILE} and {PRS_FILE}")
     return 0
 
 
