@@ -152,8 +152,8 @@ def fetch_repo_issues(
     full_name = meta.get("full_name")
     if isinstance(full_name, str) and full_name and full_name != repo:
         notes.append(f"renamed to {full_name}")
-        if notes_out is not None:
-            notes_out.extend(notes)
+    if notes_out is not None:
+        notes_out.extend(notes)
     by_number: dict[int, dict] = {}
     errors: list[str] = []
     for label in LABELS:
