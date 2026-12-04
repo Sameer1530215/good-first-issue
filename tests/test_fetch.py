@@ -1,5 +1,5 @@
 """Tests for gfi.fetch helpers. Stdlib unittest, no network access."""
-
+from unittest import mock
 import sys
 import unittest
 from pathlib import Path
@@ -212,6 +212,19 @@ class TestRepoTable(unittest.TestCase):
         readme = "# Title\n\nNo markers here.\n"
         self.assertEqual(fetch.update_readme_table(readme, "| new |"), readme)
 
-
+class TestRepoHealthCheck(unittest.TestCase):
+    def test_archived_and_renamed_repo(self):
+        fake_meta = {
+            "archived": True,
+            "full_name": "owner/new-name",
+            "language": "Python",
+            "stargazers_count": 10,
+        }
+        with mock.patch.object(fetch, "api_get", side_effect=[fake_meta, [], []]):
+            issues, lang, stars, err = fetch.fetch_repo_issues("owner/old-name", None)
+        self.assertEqual(issues, [])
+        self.assertEqual(lang, "Python")
+        self.assertEqual(stars, 10)
+        self.assertEqual(err, "")
 if __name__ == "__main__":
     unittest.main()

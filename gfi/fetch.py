@@ -144,7 +144,12 @@ def fetch_repo_issues(
         return [], None, 0, "unexpected repo metadata shape"
     language = meta.get("language")
     stars = meta.get("stargazers_count", 0) or 0
-
+    notes: list[str] = []
+    if meta.get("archived") is True:
+        notes.append("archived")
+    full_name = meta.get("full_name")
+    if isinstance(full_name, str) and full_name and full_name != repo:
+        notes.append(f"renamed to {full_name}")
     by_number: dict[int, dict] = {}
     errors: list[str] = []
     for label in LABELS:
@@ -331,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
     meta: dict[str, dict] = {}
     counts: dict[str, int] = {}
     pr_counts: dict[str, int] = {}
+    repo_notes: dict[str, list[str]] = {}
     for repo in repos:
         issues, language, stars, error = fetch_repo_issues(repo, token)
         if error and not issues:
@@ -343,6 +349,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Warning: {repo} partially fetched: {error}", file=sys.stderr)
         meta[repo] = {"language": language, "stars": stars}
         counts[repo] = len(issues)
+
+        notes: list[str] = []
+        if meta[repo].get("archived"):
+            notes.append("archived")
+            print(f"Warning: {repo} is archived", file=sys.stderr)
+        full_name = meta[repo].get("full_name")
+        if isinstance(full_name, str) and full_name and full_name != repo:
+            notes.append(f"renamed to {full_name}")
+            print(f"Warning: {repo} was renamed to {full_name}", file=sys.stderr)
+        if notes:
+            repo_notes[repo] = notes
 
         prs, bodies, pr_error = fetch_repo_prs(repo, token)
         if pr_error:
@@ -366,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         "repos_failed": failed,
         "issue_count": len(all_issues),
         "issues": all_issues,
+        "repo_notes": repo_notes,
     }
     ISSUES_FILE.parent.mkdir(parents=True, exist_ok=True)
     ISSUES_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
